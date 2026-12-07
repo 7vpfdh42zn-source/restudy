@@ -46,7 +46,7 @@ async function init(){
             const old=new Map(before.map(x=>[x.id,x])), next=new Map(after.map(x=>[x.id,x]));
             const ids=[...new Set([...old.keys(),...next.keys()])].filter(id=>!equal(old.get(id),next.get(id)));
             if(ids.length!==1)throw Error('single record required');const id=ids[0], ref=fs.doc(col,id);
-            await fs.runTransaction(db,async tx=>{const snap=await tx.get(ref);const current=snap.exists()?snap.data().record:undefined;if(equal(current,next.get(id)))return;if(!equal(current,old.get(id)))throw Error('conflict');if(next.has(id))tx.set(ref,{record:next.get(id)});else tx.delete(ref);});
+            await fs.runTransaction(db,async tx=>{const snap=await tx.get(ref);const current=snap.exists()?snap.data().record:undefined;if(equal(current,next.get(id)))return;if(!equal(current,old.get(id))){const e=Error('conflict');e.remote=current||null;throw e;}if(next.has(id))tx.set(ref,{record:next.get(id)});else tx.delete(ref);});
           }};
           const g2=window.restudyCloud.switchScope(user.uid,adapter);g=g2;
           unsubscribe=fs.onSnapshot(col,{includeMetadataChanges:true},snap=>{if(!snap.metadata.fromCache&&!snap.metadata.hasPendingWrites)window.restudyCloud.receiveCloud(g2,rows(snap));else if(snap.metadata.fromCache)window.restudyCloud.cloudError(g2);},()=>window.restudyCloud.cloudError(g2));
