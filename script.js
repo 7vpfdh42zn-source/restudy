@@ -21,7 +21,7 @@ $('minutes').addEventListener('input',()=>{if(started===null){elapsed=Math.max(0
 setInterval(paint,250);paint();
 let items=[];
 try{items=JSON.parse(localStorage.getItem(key)||'[]');if(!Array.isArray(items))items=[];}catch(e){$('error').textContent='保存データを読み込めませんでした。';}
-let cloud=null, pending=false, ready=false, generation=0, deferred=null, reviewCleanup=null, scope=null, state=null, connected=false, draining=false, conflict=false, conflicts=new Map();
+let cloud=null, pending=false, ready=false, generation=0, deferred=null, reviewCleanup=null, scope=null, state=null, connected=false, draining=false, conflict=false, conflicts=new Map(), dirty=false;
 const canonical=v=>Array.isArray(v)?v.map(canonical):v&&typeof v==='object'?Object.fromEntries(Object.keys(v).sort().map(k=>[k,canonical(v[k])])):v;
 const equal=(a,b)=>JSON.stringify(canonical(a))===JSON.stringify(canonical(b));
 const storageKey=uid=>'restudy-cloud-v074:'+uid;
@@ -33,33 +33,54 @@ function persist(v){try{localStorage.setItem(storageKey(scope),JSON.stringify(v)
 function project(){const m=new Map(state.base.map(x=>[x.id,x]));for(const q of state.queue){if(q.after)m.set(q.id,q.after);else m.delete(q.id);}return [...m.values()];}
 function switchScope(uid,adapter){
  if(scope===uid&&uid&&adapter){cloud=adapter;drain();return generation;}
- generation++; ready=false; pending=false; deferred=null; if(reviewCleanup)reviewCleanup();
+ generation++; ready=false; pending=false; deferred=null; dirty=false; if(reviewCleanup)reviewCleanup();
  scope=uid;cloud=adapter;connected=false;draining=false;conflict=false;conflicts=new Map();timerKey='restudy-timer-v04'+(uid?':'+uid:'');reviewKey='restudy-review-v04'+(uid?':'+uid:'');
  const t=readState(timerKey);elapsed=Number(t?.elapsed)||0;started=typeof t?.started==='number'?t.started:null;
  $('subject').value=t?.subject||'';$('range').value=t?.range||'';$('date').value=t?.date||today();$('level').value=t?.level||'3';$('minutes').value=(elapsed/60000).toFixed(3);paint();
  state=uid?readState(storageKey(uid)):null;ready=!uid||!!state; if(uid&&!state)state={base:[],queue:[]};items=uid?project():(readState(key)||[]);if(!Array.isArray(items))items=[];refresh();lock();report();showConflicts();if(ready)restoreReview();return generation;
 }
 function restoreReview(){const r=readState(reviewKey);if(!r||activeReview)return;const due=items.filter(x=>x.next<=today()).sort((a,b)=>a.next.localeCompare(b.next));const i=due.findIndex(x=>x.id===r.id);const card=$('dueItems').children[i];if(i>=0&&card)openReview(due[i],card,card.querySelector('button'),r);}
-function receiveCloud(g,rows){if(g!==generation||!scope)return;connected=true;if(draining||activeReview){deferred=rows;report();return;}const first=!ready;if(!persist({...state,base:rows})){connected=false;report();return;}items=project();ready=true;refresh();lock();report();if(first)restoreReview();drain();}
+// Snapshot payloads are notifications only. All authoritative reads run in drain.
+function receiveCloud(g){if(g!==generation||!scope)return;connected=true;dirty=true;drain();}
 function cloudError(g){if(g!==generation)return;connected=false;report();}
-function flushDeferred(){if(deferred&&!draining&&!activeReview){const r=deferred;deferred=null;receiveCloud(generation,r);}else drain();}
+function flushDeferred(){if(!activeReview){dirty=true;drain();}}
 function showConflicts(){const root=$('conflict-list');root.replaceChildren();for(const [id,remote] of conflicts){const qs=state.queue.filter(q=>q.id===id);if(!qs.length)continue;const local=qs.at(-1).after;const box=node('div');box.append(node('p',(local||remote||qs[0].before)?.subject+' / '+(local||remote||qs[0].before)?.range));for(const [label,value] of [['クラウド',remote],['端末',local]]){const d=node('details');d.append(node('summary',label+'の詳細'),node('pre',JSON.stringify(value,null,2)));box.append(d);}for(const [label,keep] of [['クラウドを採用',false],['端末を採用',true]]){const btn=node('button',label);btn.onclick=()=>resolveConflict(id,remote,keep);box.append(btn);}root.append(box);}}
-async function resolveConflict(id,remote,keep){if(draining||activeReview||!connected)return alert('同期処理または復習の終了後に操作してください。');if(!confirm('同期復旧用JSONを保存済みですか？選ばなかった変更は現在の記録から除外されます。'))return;const qs=state.queue.filter(q=>q.id===id);if(!qs.length)return;const local=qs.at(-1).after;const base=state.base.filter(x=>x.id!==id);if(remote)base.push(remote);const queue=state.queue.filter(q=>q.id!==id);if(keep&&!equal(remote,local))queue.push({id,before:remote||null,after:local||null});if(!persist({base,queue}))return;conflicts.delete(id);conflict=conflicts.size>0;items=project();refresh();report();showConflicts();drain();}
-async function drain(){if(!scope||!cloud?.commit||!connected||draining||!state.queue.some(q=>!conflicts.has(q.id)))return;const g=generation,adapter=cloud;let failed=false;draining=true;report();try{while(g===generation&&connected){const q=state.queue.find(q=>!conflicts.has(q.id));if(!q)break;try{await adapter.commit(q.before?[q.before]:[],q.after?[q.after]:[]);}catch(e){if(g!==generation)return;if(e.message==='conflict'){conflicts.set(q.id,e.remote||null);conflict=true;report();showConflicts();continue;}throw e;}if(g!==generation)return;const base=state.base.filter(x=>x.id!==q.id);if(q.after)base.push(q.after);if(!persist({base,queue:state.queue.filter(x=>x!==q)})){failed=true;connected=false;break;}if(!activeReview){items=project();refresh();}report();}}catch(e){failed=true;if(g===generation){connected=false;report();}}finally{if(g===generation){
- // Keep snapshots deferred until the post-transaction server read completes.
- deferred=null;
- try{if(failed)throw Error("sync failed");const rows=await adapter.refresh(true);if(g!==generation)return;
- if(!persist({...state,base:rows})){connected=false;}else{connected=true;ready=true;deferred=null;if(!activeReview){items=project();refresh();}else deferred=rows;}
- }catch(e){if(g===generation)connected=false;}
- finally{if(g===generation){draining=false;lock();report();if(connected&&!activeReview&&!failed)drain();}}
- }}}
+async function resolveConflict(id,remote,keep){if(!conflicts.has(id)||!equal(conflicts.get(id),remote))return; if(draining||activeReview||!connected)return alert('同期処理または復習の終了後に操作してください。');if(!confirm('同期復旧用JSONを保存済みですか？選ばなかった変更は現在の記録から除外されます。'))return;const qs=state.queue.filter(q=>q.id===id);if(!qs.length)return;const local=qs.at(-1).after;const base=state.base.filter(x=>x.id!==id);if(remote)base.push(remote);const queue=state.queue.filter(q=>q.id!==id);if(keep&&!equal(remote,local))queue.push({id,before:remote||null,after:local||null});if(!persist({base,queue}))return;conflicts.delete(id);conflict=conflicts.size>0;items=project();refresh();report();showConflicts();dirty=true;drain();}
+async function drain(){
+ if(!scope||!cloud?.commit||!connected||draining||activeReview||(!dirty&&!state.queue.some(q=>!conflicts.has(q.id))))return;
+ const g=generation,adapter=cloud;draining=true;report();let failed=false;
+ try{
+  while(g===generation&&connected&&!activeReview){
+   dirty=false;
+   const rows=await adapter.refresh(true);if(g!==generation)return;
+   if(!persist({...state,base:rows}))throw Error('local persistence');
+   const first=!ready;ready=true;if(!activeReview){items=project();refresh();lock();if(first)restoreReview();}
+   if(activeReview)break;
+   const q=state.queue.find(q=>!conflicts.has(q.id));
+   if(!q){if(dirty)continue;break;}
+   try{
+    await adapter.commit(q.before?[q.before]:[],q.after?[q.after]:[]);
+    if(g!==generation)return;
+    const verified=await adapter.refresh(true);if(g!==generation)return;
+    const actual=verified.find(x=>x.id===q.id)||null;
+    if(!equal(actual,q.after||null)){
+     // Preserve the operation; never acknowledge a mismatched server read.
+     conflicts.set(q.id,actual);conflict=true;
+     if(!persist({...state,base:verified}))throw Error('local persistence');
+    }else if(!persist({base:verified,queue:state.queue.filter(x=>x!==q)}))throw Error('local persistence');
+   }catch(e){if(g!==generation)return;if(e.message==='conflict'){conflicts.set(q.id,e.remote||null);conflict=true;}else throw e;}
+   if(!activeReview){items=project();refresh();}showConflicts();report();
+  }
+ }catch(e){failed=true;if(g===generation){connected=false;dirty=true;}}
+ finally{if(g===generation){draining=false;lock();report();if(!failed&&connected&&!activeReview&&(dirty||state.queue.some(q=>!conflicts.has(q.id))))drain();}}
+}
 async function save(next){if(!ready||pending)return false;if(!scope){try{localStorage.setItem(key,JSON.stringify(next));items=next;refresh();return true;}catch(e){return false;}}const a=new Map(items.map(x=>[x.id,x])),b=new Map(next.map(x=>[x.id,x]));const changes=[...new Set([...a.keys(),...b.keys()])].filter(id=>!equal(a.get(id),b.get(id))).map(id=>({id,before:a.get(id)||null,after:b.get(id)||null}));if(!persist({...state,queue:[...state.queue,...changes]}))return false;items=next;refresh();report();drain();return true;}
 function validRows(data){return Array.isArray(data)&&new Set(data.map(x=>x?.id)).size===data.length&&data.every(x=>x&&typeof x.id==='string'&&x.id.length>0&&!x.id.includes('/')&&x.id!=='.'&&x.id!=='..'&&typeof x.subject==='string'&&typeof x.range==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(x.next)&&/^\d{4}-\d{2}-\d{2}$/.test(x.date)&&[1,2,3,4,5].includes(Number(x.level))&&(!x.history||Array.isArray(x.history)));}
 async function migrate(data){if(!scope||!ready||activeReview||!validRows(data)){alert('移行できません。記録や接続状態を確認してください。');return;}const ids=new Set(items.map(x=>x.id));const add=data.filter(x=>!ids.has(x.id));if(confirm(`${data.length}件中 ${add.length}件をこのアカウントへ追加します。同じIDの${data.length-add.length}件は変更しません。元データは保持します。`))await save([...items,...add]);}
 $('migrate').onclick=()=>migrate(readState(key)||[]);
-$('retry-sync').onclick=()=>{if(draining)return;conflict=false;conflicts.clear();showConflicts();cloud?.refresh?.().catch(()=>cloudError(generation));};
+$('retry-sync').onclick=()=>{if(draining)return;conflict=false;conflicts.clear();showConflicts();receiveCloud(generation);};
 $('queue-export').onclick=()=>{const a=node('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(state,null,2)],{type:'application/json'}));a.download='restudy-sync-recovery.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);};
-window.addEventListener('online',()=>cloud?.refresh?.().catch(()=>cloudError(generation)));window.addEventListener('offline',()=>cloudError(generation));
+window.addEventListener('online',()=>receiveCloud(generation));window.addEventListener('offline',()=>cloudError(generation));
 window.restudyCloud={switchScope,receiveCloud,cloudError};
 function preview(){const date=$('date').value;$('preview').textContent=date?'次回の復習日：'+addDays(date,initialInterval($('subject').value.trim(),Number($('level').value),Math.round(duration()/1000))):'学習日を入力してください。';}
 // Experimental, bounded personalization; not a validated memory model.
