@@ -42,7 +42,7 @@ async function init(){
           const rows=snap=>snap.docs.map(d=>d.data().record);
           const canonical=v=>Array.isArray(v)?v.map(canonical):v&&typeof v==='object'?Object.fromEntries(Object.keys(v).sort().map(k=>[k,canonical(v[k])])):v;
           const equal=(a,b)=>JSON.stringify(canonical(a))===JSON.stringify(canonical(b));
-          const adapter={refresh:async()=>{const snap=await fs.getDocsFromServer(col);window.restudyCloud.receiveCloud(g2,rows(snap));},commit:async(before,after)=>{
+          const adapter={refresh:async(readOnly=false)=>{const snap=await fs.getDocsFromServer(col);const records=rows(snap);if(!readOnly)window.restudyCloud.receiveCloud(g2,records);return records;},commit:async(before,after)=>{
             const old=new Map(before.map(x=>[x.id,x])), next=new Map(after.map(x=>[x.id,x]));
             const ids=[...new Set([...old.keys(),...next.keys()])].filter(id=>!equal(old.get(id),next.get(id)));
             if(ids.length!==1)throw Error('single record required');const id=ids[0], ref=fs.doc(col,id);
