@@ -21,7 +21,7 @@ $('minutes').addEventListener('input',()=>{if(started===null){elapsed=Math.max(0
 setInterval(paint,250);paint();
 let items=[];
 try{items=JSON.parse(localStorage.getItem(key)||'[]');if(!Array.isArray(items))items=[];}catch(e){$('error').textContent='保存データを読み込めませんでした。';}
-let cloud=null, pending=false, ready=false, generation=0, deferred=null, reviewCleanup=null, scope=null, state=null, connected=false, draining=false, conflict=false, conflicts=new Map(), dirty=false;
+let cloud=null, pending=false, ready=false, generation=0, deferred=null, reviewCleanup=null, scope=null, state=null, connected=false, draining=false, conflict=false, conflicts=new Map(), dirty=false, retryTimer=null;
 const canonical=v=>Array.isArray(v)?v.map(canonical):v&&typeof v==='object'?Object.fromEntries(Object.keys(v).sort().map(k=>[k,canonical(v[k])])):v;
 const equal=(a,b)=>JSON.stringify(canonical(a))===JSON.stringify(canonical(b));
 const storageKey=uid=>'restudy-cloud-v074:'+uid;
@@ -33,7 +33,7 @@ function persist(v){try{localStorage.setItem(storageKey(scope),JSON.stringify(v)
 function project(){const m=new Map(state.base.map(x=>[x.id,x]));for(const q of state.queue){if(q.after)m.set(q.id,q.after);else m.delete(q.id);}return [...m.values()];}
 function switchScope(uid,adapter){
  if(scope===uid&&uid&&adapter){cloud=adapter;drain();return generation;}
- generation++; ready=false; pending=false; deferred=null; dirty=false; if(reviewCleanup)reviewCleanup();
+ if(retryTimer!==null){clearTimeout(retryTimer);retryTimer=null;} generation++; ready=false; pending=false; deferred=null; dirty=false; if(reviewCleanup)reviewCleanup();
  scope=uid;cloud=adapter;connected=false;draining=false;conflict=false;conflicts=new Map();timerKey='restudy-timer-v04'+(uid?':'+uid:'');reviewKey='restudy-review-v04'+(uid?':'+uid:'');
  const t=readState(timerKey);elapsed=Number(t?.elapsed)||0;started=typeof t?.started==='number'?t.started:null;
  $('subject').value=t?.subject||'';$('range').value=t?.range||'';$('date').value=t?.date||today();$('level').value=t?.level||'3';$('minutes').value=(elapsed/60000).toFixed(3);paint();
@@ -46,14 +46,29 @@ function cloudError(g){if(g!==generation)return;connected=false;report();}
 function flushDeferred(){if(!activeReview){dirty=true;drain();}}
 function showConflicts(){const root=$('conflict-list');root.replaceChildren();for(const [id,remote] of conflicts){const qs=state.queue.filter(q=>q.id===id);if(!qs.length)continue;const local=qs.at(-1).after;const box=node('div');box.append(node('p',(local||remote||qs[0].before)?.subject+' / '+(local||remote||qs[0].before)?.range));for(const [label,value] of [['クラウド',remote],['端末',local]]){const d=node('details');d.append(node('summary',label+'の詳細'),node('pre',JSON.stringify(value,null,2)));box.append(d);}for(const [label,keep] of [['クラウドを採用',false],['端末を採用',true]]){const btn=node('button',label);btn.onclick=()=>resolveConflict(id,remote,keep);box.append(btn);}root.append(box);}}
 async function resolveConflict(id,remote,keep){if(!conflicts.has(id)||!equal(conflicts.get(id),remote))return; if(draining||activeReview||!connected)return alert('同期処理または復習の終了後に操作してください。');if(!confirm('同期復旧用JSONを保存済みですか？選ばなかった変更は現在の記録から除外されます。'))return;const qs=state.queue.filter(q=>q.id===id);if(!qs.length)return;const local=qs.at(-1).after;const base=state.base.filter(x=>x.id!==id);if(remote)base.push(remote);const queue=state.queue.filter(q=>q.id!==id);if(keep&&!equal(remote,local))queue.push({id,before:remote||null,after:local||null});if(!persist({base,queue}))return;conflicts.delete(id);conflict=conflicts.size>0;items=project();refresh();report();showConflicts();dirty=true;drain();}
+// A confirmed server value acknowledges only the matching prefix of each record's queue.
+function reconcile(rows){
+ const remote=new Map(rows.map(x=>[x.id,x])), acknowledged=new Set();
+ for(const id of new Set(state.queue.map(q=>q.id))){
+  const qs=state.queue.filter(q=>q.id===id), actual=remote.get(id)||null;
+  let last=-1; for(let i=0;i<qs.length;i++)if(equal(actual,qs[i].after||null))last=i;
+  for(let i=0;i<=last;i++)acknowledged.add(qs[i]);
+ }
+ if(!persist({base:rows,queue:state.queue.filter(q=>!acknowledged.has(q))}))throw Error('local persistence');
+ for(const [id,previous] of conflicts){const actual=remote.get(id)||null;
+  if(!state.queue.some(q=>q.id===id)||!equal(actual,previous))conflicts.delete(id);
+ }
+ conflict=conflicts.size>0;showConflicts();
+}
+function scheduleRetry(g){if(retryTimer!==null)return;retryTimer=setTimeout(()=>{retryTimer=null;if(g===generation&&connected){dirty=true;drain();}},2000);}
 async function drain(){
  if(!scope||!cloud?.commit||!connected||draining||activeReview||(!dirty&&!state.queue.some(q=>!conflicts.has(q.id))))return;
- const g=generation,adapter=cloud;draining=true;report();let failed=false;
+ const g=generation,adapter=cloud;draining=true;report();let failed=false,waiting=false;
  try{
   while(g===generation&&connected&&!activeReview){
    dirty=false;
    const rows=await adapter.refresh(true);if(g!==generation)return;
-   if(!persist({...state,base:rows}))throw Error('local persistence');
+   reconcile(rows);
    const first=!ready;ready=true;if(!activeReview){items=project();refresh();lock();if(first)restoreReview();}
    if(activeReview)break;
    const q=state.queue.find(q=>!conflicts.has(q.id));
@@ -62,17 +77,18 @@ async function drain(){
     await adapter.commit(q.before?[q.before]:[],q.after?[q.after]:[]);
     if(g!==generation)return;
     const verified=await adapter.refresh(true);if(g!==generation)return;
-    const actual=verified.find(x=>x.id===q.id)||null;
-    if(!equal(actual,q.after||null)){
-     // Preserve the operation; never acknowledge a mismatched server read.
-     conflicts.set(q.id,actual);conflict=true;
-     if(!persist({...state,base:verified}))throw Error('local persistence');
-    }else if(!persist({base:verified,queue:state.queue.filter(x=>x!==q)}))throw Error('local persistence');
+    reconcile(verified);
+    if(state.queue.includes(q)){
+     // A successful transaction followed by an inconclusive read is not a conflict.
+     // Keep the queue and retry; only a transaction can establish a real conflict.
+     waiting=true;scheduleRetry(g);
+    }
    }catch(e){if(g!==generation)return;if(e.message==='conflict'){conflicts.set(q.id,e.remote||null);conflict=true;}else throw e;}
    if(!activeReview){items=project();refresh();}showConflicts();report();
+   if(waiting)break;
   }
  }catch(e){failed=true;if(g===generation){connected=false;dirty=true;}}
- finally{if(g===generation){draining=false;lock();report();if(!failed&&connected&&!activeReview&&(dirty||state.queue.some(q=>!conflicts.has(q.id))))drain();}}
+ finally{if(g===generation){draining=false;lock();report();if(!failed&&!waiting&&connected&&!activeReview&&(dirty||state.queue.some(q=>!conflicts.has(q.id))))drain();}}
 }
 async function save(next){if(!ready||pending)return false;if(!scope){try{localStorage.setItem(key,JSON.stringify(next));items=next;refresh();return true;}catch(e){return false;}}const a=new Map(items.map(x=>[x.id,x])),b=new Map(next.map(x=>[x.id,x]));const changes=[...new Set([...a.keys(),...b.keys()])].filter(id=>!equal(a.get(id),b.get(id))).map(id=>({id,before:a.get(id)||null,after:b.get(id)||null}));if(!persist({...state,queue:[...state.queue,...changes]}))return false;items=next;refresh();report();drain();return true;}
 function validRows(data){return Array.isArray(data)&&new Set(data.map(x=>x?.id)).size===data.length&&data.every(x=>x&&typeof x.id==='string'&&x.id.length>0&&!x.id.includes('/')&&x.id!=='.'&&x.id!=='..'&&typeof x.subject==='string'&&typeof x.range==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(x.next)&&/^\d{4}-\d{2}-\d{2}$/.test(x.date)&&[1,2,3,4,5].includes(Number(x.level))&&(!x.history||Array.isArray(x.history)));}
